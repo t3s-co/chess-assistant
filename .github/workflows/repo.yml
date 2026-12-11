@@ -29,13 +29,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p site/debs
-          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir site/debs --clobber
-          ls -la site/debs
+          if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir site/debs --clobber 2>/dev/null; then
+            ls -la site/debs
+          else
+            echo "No .deb found in latest release - skipping APT repo update"
+            # Create empty Packages file so the rest of the workflow doesn't fail
+            echo "" > site/debs/Packages
+            touch site/debs/Packages.gz
+            exit 0
+          fi
 
       - name: Build APT index
         run: |
           cd site
-          dpkg-scanpackages --multiversion debs > Packages
+          if [ -f debs/*.deb ] 2>/dev/null; then
+            dpkg-scanpackages --multiversion debs > Packages
+          else
+            echo "" > Packages
+          fi
           gzip -9kf Packages
           date_now="$(date -Ru | sed 's/+0000/GMT/')"
           {

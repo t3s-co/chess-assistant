@@ -41,9 +41,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir . --clobber
-          mv com.chess.assistant_*.deb chess-assistant.deb
-          ls -la chess-assistant.deb
+          if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir . --clobber 2>/dev/null; then
+            mv com.chess.assistant_*.deb chess-assistant.deb
+            ls -la chess-assistant.deb
+          else
+            echo "::error::No .deb found in latest release. Run build.yml first to create the release."
+            exit 1
+          fi
 
       - name: Install cyan
         run: |

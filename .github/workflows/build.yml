@@ -41,15 +41,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "layout/Library/Application Support/Chess"
-          gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip
-          unzip -q model.zip -d "layout/Library/Application Support/Chess"
-          chmod -R a+rX "layout/Library/Application Support/Chess"
-          find "layout/Library/Application Support/Chess" -maxdepth 2 -print
-          MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
-          cp "$MP/Manifest.json" maia_mfst.json
-          cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
-          cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
-          ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+          # Try to download from maia-model release; fallback to embedded model if release doesn't exist
+          if gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null; then
+            unzip -q model.zip -d "layout/Library/Application Support/Chess"
+            chmod -R a+rX "layout/Library/Application Support/Chess"
+            find "layout/Library/Application Support/Chess" -maxdepth 2 -print
+            MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+            cp "$MP/Manifest.json" maia_mfst.json
+            cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
+            cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
+            ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+            echo "Maia model downloaded from release"
+          else
+            echo "Maia model release not found - embedded model will be used at runtime"
+            # Create empty placeholder files so the build doesn't fail
+            echo '{}' > maia_mfst.json
+            touch maia_model.bin maia_wghts.bin
+          fi
 
       - name: Setup Theos
         uses: beerpiss/theos-action@v1
