@@ -32,7 +32,7 @@ concurrency:
 jobs:
   build-deb:
     name: Build .deb
-    runs-on: macos-latest
+    runs-on: macos-15
     outputs:
       deb_path: ${{ steps.deb.outputs.path }}
       deb_name: ${{ steps.deb.outputs.name }}
@@ -107,7 +107,7 @@ jobs:
   publish-deb:
     name: Publish .deb to releases
     needs: build-deb
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Download .deb artifact
         uses: actions/download-artifact@v4
@@ -211,7 +211,7 @@ jobs:
     name: Build IPA (if URL provided)
     if: ${{ github.event.inputs.ipa_url != '' }}
     needs: publish-deb
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
