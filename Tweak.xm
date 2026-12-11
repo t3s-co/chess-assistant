@@ -677,7 +677,12 @@ static UIWindow *gBtnWin = nil;
 static UIButton *gFloatBtn = nil;
 
 static void setupFloatingButton(void) {
-    if (gBtnWin) return;
+    if (gBtnWin) {
+        dbg(@"setupFloatingButton: already exists");
+        return;
+    }
+
+    dbg(@"setupFloatingButton: creating button");
 
     UIWindowScene *activeScene = nil;
     if (@available(iOS 13, *)) {
@@ -709,6 +714,8 @@ static void setupFloatingButton(void) {
     CGFloat x = screenW - btnSize - 8;
     CGFloat y = screenH * 0.45;
 
+    dbg([NSString stringWithFormat:@"setupFloatingButton: screen %fx%f, btn at %f,%f", screenW, screenH, x, y]);
+
     gFloatBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     gFloatBtn.frame = CGRectMake(x, y, btnSize, btnSize);
     gFloatBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.15 alpha:0.85];
@@ -732,6 +739,8 @@ static void setupFloatingButton(void) {
     [gBtnWin makeKeyAndVisible];
 
     [[UIApplication sharedApplication].delegate.window makeKeyWindow];
+
+    dbg([NSString stringWithFormat:@"setupFloatingButton: done, btnWin=%@ hidden=%d", gBtnWin, gBtnWin.hidden]);
 }
 
 %hook UIWindow
@@ -3663,9 +3672,11 @@ static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
 %hook CHAppDelegate
 - (void)applicationDidBecomeActive:(id)app {
     %orig;
+    dbg(@"CHAppDelegate applicationDidBecomeActive");
     loadPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        dbg(@"dispatch: calling setupFloatingButton");
         setupFloatingButton();
 
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
