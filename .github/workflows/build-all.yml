@@ -1,0 +1,261 @@
+name: Build All (Deb + IPA + APT Repo)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to a decrypted Chess.com .ipa (optional)"
+        required: false
+        type: string
+      ipa_label:
+        description: "Label for IPA output filename (e.g. ios16, ios17)"
+        required: false
+        default: "ios17"
+        type: string
+      create_release:
+        description: "Create versioned release (v2.5.3, etc.)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build-all
+  cancel-in-progress: true
+
+jobs:
+  build-deb:
+    name: Build .deb
+    runs-on: macos-latest
+    outputs:
+      deb_path: ${{ steps.deb.outputs.path }}
+      deb_name: ${{ steps.deb.outputs.name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone Stockfish 18 + fetch net
+        run: |
+          git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git sf
+          cd sf/src && make net && ls -la *.nnue
+
+      - name: Cross-compile Stockfish for iOS arm64 -> libstockfish.a
+        run: |
+          cd sf/src
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CXX=$(xcrun -sdk iphoneos -f clang++)
+          FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=15.0 \
+                 -std=c++17 -O3 -DNDEBUG -fno-exceptions \
+                 -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 \
+                 -I. -w"
+          set -e
+          for f in $(find . -name '*.cpp' ! -path './universal/*'); do
+            $CXX $FLAGS -c "$f" -o "$f.o"
+          done
+          ar rcs libstockfish.a $(find . -name '*.cpp.o' ! -name 'main.cpp.o')
+          echo "libstockfish.a: $(du -h libstockfish.a | cut -f1)"
+
+      - name: Fetch Maia CoreML model into layout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "layout/Library/Application Support/Chess"
+          # Try to download from maia-model release; fallback to embedded model if release doesn't exist
+          if gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null; then
+            unzip -q model.zip -d "layout/Library/Application Support/Chess"
+            chmod -R a+rX "layout/Library/Application Support/Chess"
+            find "layout/Library/Application Support/Chess" -maxdepth 2 -print
+            MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+            cp "$MP/Manifest.json" maia_mfst.json
+            cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
+            cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
+            ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+            echo "Maia model downloaded from release"
+          else
+            echo "Maia model release not found - embedded model will be used at runtime"
+            # Create empty placeholder files so the build doesn't fail
+            echo '{}' > maia_mfst.json
+            touch maia_model.bin maia_wghts.bin
+          fi
+
+      - name: Setup Theos
+        uses: beerpiss/theos-action@v1
+        with:
+          cache: false
+
+      - name: Build .deb
+        id: deb
+        run: |
+          make package FINALPACKAGE=1
+          DEB=$(ls packages/*.deb | head -1)
+          echo "path=$DEB" >> $GITHUB_OUTPUT
+          echo "name=$(basename $DEB)" >> $GITHUB_OUTPUT
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chess-assistant-deb
+          path: packages/*.deb
+          retention-days: 30
+
+  publish-deb:
+    name: Publish .deb to releases
+    needs: build-deb
+    runs-on: macos-latest
+    steps:
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chess-assistant-deb
+          path: packages
+
+      - name: Publish to latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DEB=$(ls packages/*.deb | head -1)
+          echo "built: $DEB"
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest "$DEB" \
+            --title "Chess Assistant (rolling build)" \
+            --notes "Rolling dev build. Use the latest versioned release for stable download." \
+            --prerelease
+
+      - name: Create versioned release (if requested)
+        if: ${{ github.event.inputs.create_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DEB=$(ls packages/*.deb | head -1)
+          VERSION=$(echo "$DEB" | sed -E 's/.*_([0-9]+\.[0-9]+\.[0-9]+)_.*/\1/')
+          TAG="v$VERSION"
+          gh release create "$TAG" "$DEB" \
+            --title "Chess Assistant $VERSION" \
+            --notes "Stable release $VERSION" || true
+
+  build-apt-repo:
+    name: Build & Deploy APT Repo
+    needs: publish-deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dpkg-dev
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev
+
+      - name: Download .deb from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site/debs
+          if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir site/debs --clobber 2>/dev/null; then
+            ls -la site/debs
+          else
+            echo "No .deb found in latest release - skipping APT repo update"
+            echo "" > site/debs/Packages
+            touch site/debs/Packages.gz
+            exit 0
+          fi
+
+      - name: Build APT index
+        run: |
+          cd site
+          if [ -f debs/*.deb ] 2>/dev/null; then
+            dpkg-scanpackages --multiversion debs > Packages
+          else
+            echo "" > Packages
+          fi
+          gzip -9kf Packages
+          date_now="$(date -Ru | sed 's/+0000/GMT/')"
+          {
+            echo "Origin: Chess Assistant"
+            echo "Label: Chess Assistant"
+            echo "Suite: stable"
+            echo "Version: 1.0"
+            echo "Codename: ios"
+            echo "Architectures: iphoneos-arm64"
+            echo "Components: main"
+            echo "Description: On-device Stockfish 18 + Maia 3 assistant for Chess.com"
+            echo "Date: $date_now"
+          } > Release
+          for algo in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum; do
+            label="${algo%%:*}"; tool="${algo##*:}"
+            echo "$label:" >> Release
+            for file in Packages Packages.gz; do
+              echo " $($tool "$file" | cut -d' ' -f1) $(stat -c%s "$file") $file" >> Release
+            done
+          done
+          cat Release
+
+      - name: Landing page
+        run: |
+          cp web/index.html site/index.html
+          printf '' > site/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-ipa:
+    name: Build IPA (if URL provided)
+    if: ${{ github.event.inputs.ipa_url != '' }}
+    needs: publish-deb
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download decrypted IPA
+        env:
+          IPA_URL: ${{ github.event.inputs.ipa_url }}
+        run: |
+          curl -fL --retry 3 -o chess.ipa "$IPA_URL"
+          [ -s chess.ipa ] || { echo "::error::downloaded IPA is empty"; exit 1; }
+
+      - name: Read Chess version + set output name
+        id: version
+        run: |
+          unzip -qq chess.ipa -d _ver
+          PLIST="$(find _ver/Payload -maxdepth 2 -name Info.plist | head -1)"
+          VER="$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null || echo unknown)"
+          rm -rf _ver
+          echo "CHESS_VER=$VER" >> $GITHUB_OUTPUT
+          LABEL="${{ github.event.inputs.ipa_label }}"
+          echo "OUT=ChessAssistant_v2.5.2_Chess${VER}_${LABEL}.ipa" >> $GITHUB_OUTPUT
+          echo "output: ChessAssistant_v2.5.2_Chess${VER}_${LABEL}.ipa"
+
+      - name: Download .deb from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir . --clobber
+          mv com.chess.assistant_*.deb chess-assistant.deb
+          ls -la chess-assistant.deb
+
+      - name: Install cyan
+        run: |
+          brew install ldid
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Inject tweak into IPA
+        run: |
+          cyan -i chess.ipa -o "${{ steps.version.outputs.OUT }}" \
+               -uwef chess-assistant.deb -n "Chess" -b com.chess.iphone
+          ls -la "${{ steps.version.outputs.OUT }}"
+
+      - name: Upload IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload latest "${{ steps.version.outputs.OUT }}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload v2.5.2 "${{ steps.version.outputs.OUT }}" --repo "$GITHUB_REPOSITORY" --clobber || true
