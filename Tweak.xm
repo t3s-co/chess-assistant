@@ -29,6 +29,7 @@
 #define PREF_APJITRNG @"ChessAssist_AutoPlayJitterRange"
 #define PREF_AP2ND    @"ChessAssist_AutoPlaySecondBest"
 #define PREF_AP2NDPCT @"ChessAssist_AutoPlaySecondBestPct"
+#define PREF_TEAM     @"ChessAssist_Team"
 #define DEFAULT_ELO  800
 
 static NSInteger gElo     = DEFAULT_ELO;
@@ -40,6 +41,7 @@ static NSDate   *gLastFetch = nil;
 static __weak id gOnlineGame = nil;
 static NSDate   *gLoadTime = nil;
 static NSInteger gMyColor = -1;
+static NSInteger gTeamPref = -1; // -1=Auto, 0=White, 1=Black
 static double    gLastEval = 0;
 static BOOL      gHasEval  = NO;
 static int       gForcedFlip = -1;
@@ -121,6 +123,7 @@ static void savePrefs(void) {
     [d setDouble:gAutoPlayJitterRange forKey:PREF_APJITRNG];
     [d setBool:gAutoPlaySecondBest forKey:PREF_AP2ND];
     [d setInteger:gAutoPlaySecondBestPct forKey:PREF_AP2NDPCT];
+    [d setInteger:gTeamPref forKey:PREF_TEAM];
     [d synchronize];
 }
 static void loadPrefs(void) {
@@ -154,6 +157,7 @@ static void loadPrefs(void) {
     }
     if (gAutoPlaySecondBestPct < 0) gAutoPlaySecondBestPct = 0;
     if (gAutoPlaySecondBestPct > 50) gAutoPlaySecondBestPct = 50;
+    if ([d objectForKey:PREF_TEAM]) gTeamPref = [d integerForKey:PREF_TEAM];
     if (gArrowCount < 1) gArrowCount = 1; if (gArrowCount > 3) gArrowCount = 3;
 }
 
@@ -1434,11 +1438,17 @@ static void clampGeloToActiveRange(void) {
         hdr.axis = UILayoutConstraintAxisHorizontal; hdr.alignment = UIStackViewAlignmentCenter;
         [_stack addArrangedSubview:hdr];
 
+        NSString *teamStr;
+        if (gTeamPref >= 0) {
+            teamStr = [NSString stringWithFormat:@"%@ (forced)", gTeamPref == 0 ? @"White" : @"Black"];
+        } else {
+            teamStr = gMyColor == 0 ? @"White" : (gMyColor == 1 ? @"Black" : @"Auto");
+        }
         NSString *sub = [NSString stringWithFormat:@"%@ · Depth %ld · %@ · Playing %@",
             gEnabled ? @"Active" : @"Paused",
             (long)eloToDepth(gElo),
             gUseMaia ? @"Maia" : @"Stockfish",
-            gMyColor == 0 ? @"White" : (gMyColor == 1 ? @"Black" : @"—")];
+            teamStr];
         UILabel *subLbl = [self lbl:sub size:13 weight:UIFontWeightSemibold color:[UIColor colorWithWhite:0.75 alpha:1]];
         [_stack addArrangedSubview:subLbl];
         [_stack setCustomSpacing:12 afterView:hdr];
@@ -1484,6 +1494,19 @@ static void clampGeloToActiveRange(void) {
             eloHdr, [self sliderRow:elo], _eloTier]];
         eloCol.axis = UILayoutConstraintAxisVertical; eloCol.spacing = 8;
         [_stack addArrangedSubview:[self group:eloCol]];
+
+        // ---- TEAM ----
+        [_stack addArrangedSubview:[self sectionLabel:@"Team"]];
+
+        UISegmentedControl *teamSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"White", @"Black"]];
+        teamSeg.selectedSegmentIndex = gTeamPref + 1; // -1->0, 0->1, 1->2
+        [self styleSeg:teamSeg];
+        [teamSeg addTarget:self action:@selector(teamSeg:) forControlEvents:UIControlEventValueChanged];
+
+        UIStackView *teamCol = [[UIStackView alloc] initWithArrangedSubviews:@[
+            [self rowTitle:@"Play As" control:teamSeg]]];
+        teamCol.axis = UILayoutConstraintAxisVertical; teamCol.spacing = 8;
+        [_stack addArrangedSubview:[self group:teamCol]];
 
         // ---- DISPLAY ----
         [_stack addArrangedSubview:[self sectionLabel:@"Display"]];
@@ -1632,6 +1655,13 @@ static void clampGeloToActiveRange(void) {
     gArrowThick = s.selectedSegmentIndex == 0 ? 0.7 : (s.selectedSegmentIndex == 2 ? 1.4 : 1.0);
     savePrefs(); redrawArrows();
 }
+- (void)teamSeg:(UISegmentedControl *)s {
+    gTeamPref = s.selectedSegmentIndex - 1; // 0->-1(Auto), 1->0(White), 2->1(Black)
+    savePrefs();
+    gMyColor = -1; // Reset detected color so it re-detects with new preference
+    gLastFen = nil;
+    [self populate];
+}
 - (void)swEvalBar:(UISwitch *)s {
     gShowEvalBar = s.on; savePrefs();
     if (!gShowEvalBar) removeEvalBar(); else updateEvalBar();
@@ -1730,6 +1760,7 @@ static void clampGeloToActiveRange(void) {
     gAutoPlaySecondBest = NO;
     gAutoPlaySecondBestPct = 10;
     gElo          = 1000;
+    gTeamPref     = -1; // Reset to auto
     gLastFen      = nil;
     gLastAutoPlayed = nil;
     savePrefs();
@@ -1922,10 +1953,15 @@ static BOOL detectBoardFlipped(UIView *board) {
 #pragma mark - Auto Play (synthetic touches)
 
 static void setMyColor(NSInteger c, NSString *src) {
-    if (gMyColor != c) {
-        dbg([NSString stringWithFormat:@"COLOR %ld -> %ld  (%@)", (long)gMyColor, (long)c, src]);
+    // Respect team preference: if user has manually selected a team, use that instead of auto-detection
+    NSInteger finalColor = c;
+    if (gTeamPref >= 0) {
+        finalColor = gTeamPref; // 0 = White, 1 = Black
     }
-    gMyColor = c;
+    if (gMyColor != finalColor) {
+        dbg([NSString stringWithFormat:@"COLOR %ld -> %ld  (%@)%@", (long)gMyColor, (long)finalColor, src, gTeamPref >= 0 ? @" [PREF]" : @""]);
+    }
+    gMyColor = finalColor;
 }
 
 static int fenSideToMove(NSString *fen) {
