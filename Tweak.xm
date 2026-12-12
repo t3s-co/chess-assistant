@@ -1698,8 +1698,9 @@ static void clampGeloToActiveRange(void) {
     clampGeloToActiveRange();
     savePrefs(); gLastFen = nil;
     if (gUseMaia) ensureMaiaLoaded();
-    dbg([NSString stringWithFormat:@"engine: %@ — strength range %@", gUseMaia ? @"MAIA" : @"SF18",
-         gUseMaia ? @"900–2000 (human-like)" : @"400–3500"]);
+    NSString *engineName = gUseMaia ? @"MAIA" : @"SF18";
+    NSString *range = gUseMaia ? @"900–2000 (human-like)" : @"400–3500";
+    dbg([NSString stringWithFormat:@"engine: %@ — strength range %@", engineName, range]);
     [self populate];
 }
 - (void)swAutoPlay:(UISwitch *)s {
@@ -2331,6 +2332,7 @@ static void ensureMaiaLoaded(void) {
     });
 }
 
+
 // SAN for one UCI move in the given position: board state gives piece/capture,
 // Stockfish legal-move enumeration handles disambiguation.
 static NSString *sanForMove(NSString *fen, NSString *uci) {
@@ -2488,6 +2490,7 @@ static void fetchMove(NSString *fen) {
     BOOL stmWhite = ([fen rangeOfString:@" w "].location != NSNotFound);
 
     if (gUseMaia) ensureMaiaLoaded();
+    if (gUseLCZero) ensureLCZeroLoaded();
     if (gUseMaia && MaiaAvailable()) {
         dbg([NSString stringWithFormat:@"maia elo%ld: %@", (long)gElo,
              [fen substringToIndex:MIN(fen.length, 45)]]);
@@ -3206,7 +3209,8 @@ static BOOL processBotBoard(UIView *board) {
     } else {
         engineSide = gBotSide; // Auto-detected bot side
     }
-    if (engineSide == userColor) {
+    // Compare with gSide (side to move from FEN), not userColor (player's piece color)
+    if (engineSide >= 0 && engineSide == gSide) {
         fetchMove(fen);
     } else {
         clearArrow();
