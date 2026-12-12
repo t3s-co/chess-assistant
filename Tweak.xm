@@ -2781,12 +2781,19 @@ static void enginePollTick(void) {
                 NSString *fen = decodeTCNToFEN(iFen, encoded ?: @"");
                 if (fen.length) {
                     parseFEN(fen);
-                    if (!(gMyColor >= 0 && gMyColor != gSide)) {
-                        gForcedFlip = -1;
-                        fetchMove(fen);
+                    // Determine which side the engine should play for based on team preference
+                    NSInteger engineSide;
+                    if (gTeamPref >= 0) {
+                        engineSide = gTeamPref; // User forced a team
                     } else {
+                        engineSide = gMyColor; // Auto-detected
+                    }
+                    if (engineSide >= 0 && engineSide != gSide) {
                         clearArrow();
                         analyzeUserMove(fen);
+                    } else {
+                        gForcedFlip = -1;
+                        fetchMove(fen);
                     }
                 }
             }
@@ -2801,7 +2808,14 @@ static void enginePollTick(void) {
             gLastEngineFEN = [sfn copy];
             parseFEN(sfn);
 
-            if (gMyColor >= 0 && gMyColor != gSide) { analyzeUserMove(sfn); return; }
+            // Determine which side the engine should play for based on team preference
+            NSInteger engineSide;
+            if (gTeamPref >= 0) {
+                engineSide = gTeamPref; // User forced a team
+            } else {
+                engineSide = gMyColor; // Auto-detected
+            }
+            if (engineSide >= 0 && engineSide != gSide) { analyzeUserMove(sfn); return; }
 
             dbg([NSString stringWithFormat:@"SWIFT FEN: %@",
                  [sfn substringToIndex:MIN(sfn.length, 55)]]);
@@ -2826,7 +2840,14 @@ static void enginePollTick(void) {
                 gLastEngineFEN = [decoded copy];
                 parseFEN(decoded);
 
-                if (gMyColor >= 0 && gMyColor != gSide) { analyzeUserMove(decoded); return; }
+                // Determine which side the engine should play for based on team preference
+                NSInteger engineSide;
+                if (gTeamPref >= 0) {
+                    engineSide = gTeamPref; // User forced a team
+                } else {
+                    engineSide = gMyColor; // Auto-detected
+                }
+                if (engineSide >= 0 && engineSide != gSide) { analyzeUserMove(decoded); return; }
 
                 dbg([NSString stringWithFormat:@"SWIFT TCN→FEN: %@",
                      [decoded substringToIndex:MIN(decoded.length, 55)]]);
@@ -3178,7 +3199,14 @@ static BOOL processBotBoard(UIView *board) {
         sLastBotFen = [fen copy];
         dbg([NSString stringWithFormat:@"BOT FEN: %@", fen]);
     }
-    if (gBotSide == userColor) {
+    // Determine which side the engine should play for based on team preference
+    NSInteger engineSide;
+    if (gTeamPref >= 0) {
+        engineSide = gTeamPref; // User forced a team, engine plays for that team
+    } else {
+        engineSide = gBotSide; // Auto-detected bot side
+    }
+    if (engineSide == userColor) {
         fetchMove(fen);
     } else {
         clearArrow();
@@ -3304,7 +3332,14 @@ static BOOL drivePuzzle(UIView *board) {
     NSString *pf = buildPuzzleFENFromLabels(board);
     if (!pf.length) return NO;
     parseFEN(pf);
-    setMyColor(gSide, @"drivePuzzle");
+    // Determine which side the engine should play for based on team preference
+    NSInteger engineSide;
+    if (gTeamPref >= 0) {
+        engineSide = gTeamPref; // User forced a team
+    } else {
+        engineSide = gSide; // Auto-detected
+    }
+    setMyColor(engineSide, @"drivePuzzle");
     static NSString *sLastPuzzleFen = nil;
     if (![pf isEqualToString:sLastPuzzleFen]) {
         sLastPuzzleFen = [pf copy];
@@ -3312,7 +3347,13 @@ static BOOL drivePuzzle(UIView *board) {
     }
     gForcedFlip = -1;
     gDrawBoard = board;
-    fetchMove(pf);
+    // Only fetch move if it's our side's turn
+    if (engineSide >= 0 && engineSide == gSide) {
+        fetchMove(pf);
+    } else {
+        clearArrow();
+        analyzeUserMove(pf);
+    }
     return YES;
 }
 
