@@ -1669,6 +1669,16 @@ static void clampGeloToActiveRange(void) {
     savePrefs();
     gMyColor = -1; // Reset detected color so it re-detects with new preference
     gLastFen = nil;
+    // Clear board references so next enginePollTick re-detects board and color
+    gBoardView = nil;
+    gDrawBoard = nil;
+    gBotBoard = nil;
+    gPuzzleBoard = nil;
+    gOnlineDrawBoard = nil;
+    gOnlineGame = nil;
+    gBotSeen = nil;
+    gOnlineSeen = nil;
+    gLastAutoPlayed = nil;
     [self populate];
 }
 - (void)swEvalBar:(UISwitch *)s {
