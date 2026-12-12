@@ -2490,7 +2490,6 @@ static void fetchMove(NSString *fen) {
     BOOL stmWhite = ([fen rangeOfString:@" w "].location != NSNotFound);
 
     if (gUseMaia) ensureMaiaLoaded();
-    if (gUseLCZero) ensureLCZeroLoaded();
     if (gUseMaia && MaiaAvailable()) {
         dbg([NSString stringWithFormat:@"maia elo%ld: %@", (long)gElo,
              [fen substringToIndex:MIN(fen.length, 45)]]);
