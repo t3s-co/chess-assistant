@@ -60,6 +60,12 @@ jobs:
             echo "::warning::Maia model unavailable; building with Stockfish only"
           fi
 
+      - name: Unlink legacy OpenSSL before installing dependencies
+        run: |
+          if brew list --versions openssl@1.1 >/dev/null 2>&1; then
+            brew unlink openssl@1.1
+          fi
+
       - name: Setup Theos
         uses: beerpiss/theos-action@v1
         with:

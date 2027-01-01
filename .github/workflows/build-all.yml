@@ -79,6 +79,12 @@ jobs:
             echo "::warning::Maia model unavailable; building with Stockfish only"
           fi
 
+      - name: Unlink legacy OpenSSL before installing dependencies
+        run: |
+          if brew list --versions openssl@1.1 >/dev/null 2>&1; then
+            brew unlink openssl@1.1
+          fi
+
       - name: Setup Theos
         uses: beerpiss/theos-action@v1
         with:
@@ -242,6 +248,12 @@ jobs:
           DEBS=(packages/com.chess.assistant_*.deb)
           [ "${#DEBS[@]}" -eq 1 ] && [ -f "${DEBS[0]}" ] || { echo "::error::Expected exactly one .deb"; exit 1; }
           cp "${DEBS[0]}" chess-assistant.deb
+
+      - name: Unlink legacy OpenSSL before installing dependencies
+        run: |
+          if brew list --versions openssl@1.1 >/dev/null 2>&1; then
+            brew unlink openssl@1.1
+          fi
 
       - name: Install cyan
         run: |
