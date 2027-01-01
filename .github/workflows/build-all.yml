@@ -1,8 +1,6 @@
 name: Build All (Deb + IPA + APT Repo)
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       ipa_url:
@@ -26,8 +24,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: build-all
-  cancel-in-progress: true
+  group: chess-publish
+  cancel-in-progress: false
 
 jobs:
   build-deb:
@@ -66,7 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "layout/Library/Application Support/Chess"
-          # Try to download from maia-model release; fallback to embedded model if release doesn't exist
+          # Maia is optional; embed only the files from a successful download.
           if gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null; then
             unzip -q model.zip -d "layout/Library/Application Support/Chess"
             chmod -R a+rX "layout/Library/Application Support/Chess"
@@ -78,10 +76,7 @@ jobs:
             ls -la maia_mfst.json maia_model.bin maia_wghts.bin
             echo "Maia model downloaded from release"
           else
-            echo "Maia model release not found - embedded model will be used at runtime"
-            # Create empty placeholder files so the build doesn't fail
-            echo '{}' > maia_mfst.json
-            touch maia_model.bin maia_wghts.bin
+            echo "::warning::Maia model unavailable; building with Stockfish only"
           fi
 
       - name: Setup Theos
@@ -91,11 +86,13 @@ jobs:
 
       - name: Build .deb
         id: deb
+        env:
+          THEOS: ${{ github.workspace }}/theos
         run: |
           make package FINALPACKAGE=1
           DEB=$(ls packages/*.deb | head -1)
-          echo "path=$DEB" >> $GITHUB_OUTPUT
-          echo "name=$(basename $DEB)" >> $GITHUB_OUTPUT
+          echo "path=$DEB" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$DEB")" >> "$GITHUB_OUTPUT"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -145,34 +142,29 @@ jobs:
     name: Build & Deploy APT Repo
     needs: publish-deb
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dpkg-dev
         run: sudo apt-get update && sudo apt-get install -y dpkg-dev
 
-      - name: Download .deb from latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p site/debs
-          if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir site/debs --clobber 2>/dev/null; then
-            ls -la site/debs
-          else
-            echo "No .deb found in latest release - skipping APT repo update"
-            echo "" > site/debs/Packages
-            touch site/debs/Packages.gz
-            exit 0
-          fi
+      - name: Download this build's .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chess-assistant-deb
+          path: site/debs
 
       - name: Build APT index
         run: |
           cd site
-          if [ -f debs/*.deb ] 2>/dev/null; then
-            dpkg-scanpackages --multiversion debs > Packages
-          else
-            echo "" > Packages
-          fi
+          compgen -G 'debs/*.deb' > /dev/null || { echo "::error::No .deb packages to index"; exit 1; }
+          dpkg-scanpackages --multiversion debs > Packages
           gzip -9kf Packages
           date_now="$(date -Ru | sed 's/+0000/GMT/')"
           {
@@ -226,23 +218,30 @@ jobs:
 
       - name: Read Chess version + set output name
         id: version
+        env:
+          IPA_LABEL: ${{ inputs.ipa_label }}
         run: |
           unzip -qq chess.ipa -d _ver
           PLIST="$(find _ver/Payload -maxdepth 2 -name Info.plist | head -1)"
           VER="$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null || echo unknown)"
           rm -rf _ver
-          echo "CHESS_VER=$VER" >> $GITHUB_OUTPUT
-          LABEL="${{ github.event.inputs.ipa_label }}"
-          echo "OUT=ChessAssistant_v2.5.2_Chess${VER}_${LABEL}.ipa" >> $GITHUB_OUTPUT
+          echo "CHESS_VER=$VER" >> "$GITHUB_OUTPUT"
+          LABEL="$IPA_LABEL"
+          [[ "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Invalid IPA label"; exit 1; }
+          echo "OUT=ChessAssistant_v2.5.2_Chess${VER}_${LABEL}.ipa" >> "$GITHUB_OUTPUT"
           echo "output: ChessAssistant_v2.5.2_Chess${VER}_${LABEL}.ipa"
 
-      - name: Download .deb from latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download this build's .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: chess-assistant-deb
+          path: packages
+
+      - name: Select .deb
         run: |
-          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir . --clobber
-          mv com.chess.assistant_*.deb chess-assistant.deb
-          ls -la chess-assistant.deb
+          DEBS=(packages/com.chess.assistant_*.deb)
+          [ "${#DEBS[@]}" -eq 1 ] && [ -f "${DEBS[0]}" ] || { echo "::error::Expected exactly one .deb"; exit 1; }
+          cp "${DEBS[0]}" chess-assistant.deb
 
       - name: Install cyan
         run: |
@@ -250,14 +249,16 @@ jobs:
           pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
       - name: Inject tweak into IPA
+        env:
+          OUT: ${{ steps.version.outputs.OUT }}
         run: |
-          cyan -i chess.ipa -o "${{ steps.version.outputs.OUT }}" \
+          cyan -i chess.ipa -o "$OUT" \
                -uwef chess-assistant.deb -n "Chess" -b com.chess.iphone
-          ls -la "${{ steps.version.outputs.OUT }}"
+          ls -la "$OUT"
 
       - name: Upload IPA to release
         env:
           GH_TOKEN: ${{ github.token }}
+          OUT: ${{ steps.version.outputs.OUT }}
         run: |
-          gh release upload latest "${{ steps.version.outputs.OUT }}" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release upload v2.5.2 "${{ steps.version.outputs.OUT }}" --repo "$GITHUB_REPOSITORY" --clobber || true
+          gh release upload latest "$OUT" --repo "$GITHUB_REPOSITORY" --clobber

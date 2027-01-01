@@ -9,6 +9,7 @@
 #include <iostream>
 #include <sstream>
 #include <cstring>
+#include <chrono>
 
 #include <atomic>
 
@@ -25,6 +26,95 @@ using namespace Stockfish;
 static std::atomic<bool> gEngineReady{false};
 
 namespace {
+
+// Stockfish assumes well-formed FEN and can access invalid squares before an
+// exception is possible. Validate the complete boundary before Position::set.
+bool validatedFen(const char *fen, std::string &normalized) {
+    if (!fen) return false;
+    size_t length = 0;
+    while (length < 256 && fen[length]) ++length;
+    if (length == 0 || length == 256) return false;
+    std::istringstream input(std::string(fen, length));
+    std::string fields[6], extra;
+    for (auto &field : fields)
+        if (!(input >> field)) return false;
+    if (input >> extra) return false;
+    if (fields[1] != "w" && fields[1] != "b") return false;
+
+    char board[64] = {};
+    int rank = 7, file = 0, kings[2] = {}, pawns[2] = {}, pieces[2] = {};
+    for (char piece : fields[0]) {
+        if (piece == '/') {
+            if (file != 8 || rank == 0) return false;
+            --rank; file = 0;
+        } else if (piece >= '1' && piece <= '8') {
+            file += piece - '0';
+            if (file > 8) return false;
+        } else {
+            if (!std::strchr("PNBRQKpnbrqk", piece) || file >= 8) return false;
+            int color = piece >= 'a' ? 1 : 0;
+            board[rank * 8 + file++] = piece;
+            if (++pieces[color] > 16) return false;
+            if (piece == 'K' || piece == 'k') ++kings[color];
+            if (piece == 'P' || piece == 'p') {
+                if (rank == 0 || rank == 7 || ++pawns[color] > 8) return false;
+            }
+        }
+    }
+    if (rank != 0 || file != 8 || kings[0] != 1 || kings[1] != 1) return false;
+
+    if (fields[2] != "-") {
+        unsigned rights = 0;
+        const char *castling = "KQkq";
+        for (char right : fields[2]) {
+            const char *found = std::strchr(castling, right);
+            if (!found) return false;
+            unsigned index = unsigned(found - castling);
+            if (rights & (1u << index)) return false;
+            rights |= 1u << index;
+            int kingSquare = index < 2 ? 4 : 60;
+            int rookSquare = index < 2 ? (index == 0 ? 7 : 0) : (index == 2 ? 63 : 56);
+            if (board[kingSquare] != (index < 2 ? 'K' : 'k')
+                || board[rookSquare] != (index < 2 ? 'R' : 'r')) return false;
+        }
+    }
+    if (fields[3] != "-") {
+        const std::string &ep = fields[3];
+        bool black = fields[1] == "b";
+        if (ep.size() != 2 || ep[0] < 'a' || ep[0] > 'h'
+            || ep[1] != (black ? '3' : '6')) return false;
+        int square = (ep[1] - '1') * 8 + ep[0] - 'a';
+        int pushedPawn = square + (black ? 8 : -8);
+        int origin = square + (black ? -8 : 8);
+        if (board[square] || board[origin] || board[pushedPawn] != (black ? 'P' : 'p'))
+            return false;
+    }
+    for (int i = 4; i < 6; ++i) {
+        int number = 0;
+        for (char digit : fields[i]) {
+            if (digit < '0' || digit > '9') return false;
+            number = number * 10 + digit - '0';
+            if (number > 1000000) return false;
+        }
+        if (i == 5 && number == 0) return false;
+    }
+    normalized = fields[0];
+    for (int i = 1; i < 6; ++i) normalized += " " + fields[i];
+    return true;
+}
+
+bool loadPosition(const char *fen, Position &position, StateInfo &state) {
+    std::string normalized;
+    if (!validatedFen(fen, normalized)) return false;
+    EngineStart();
+    for (int i = 0; i < 500 && !gEngineReady.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!gEngineReady.load()) return false;
+    position.set(normalized, false, &state);
+    Color us = position.side_to_move();
+    return !(position.attackers_to(position.square<KING>(~us)) & position.pieces(us))
+        && popcount(position.checkers()) <= 2;
+}
 
 class InBuf : public std::streambuf {
     std::mutex m;
@@ -60,7 +150,7 @@ class OutBuf : public std::streambuf {
     std::function<void(const std::string &)> onLine;
 protected:
     int overflow(int c) override {
-        if (c == traits_type::eof()) return c;
+        if (c == traits_type::eof()) return traits_type::not_eof(c);
         std::string done;
         bool flush = false;
         {
@@ -150,7 +240,10 @@ void handleLine(const std::string &ln) {
         { std::istringstream is(ln.substr(pvp + 4)); is >> firstMove; }
         if (firstMove.empty()) return;
 
+        std::lock_guard<std::mutex> lk(gReqMutex);
+        if (!gBusy) return;
         Cand &c = gCand[idx];
+        c = Cand();
         c.move = firstMove; c.filled = true;
         size_t sp = ln.find(" score ");
         if (sp != std::string::npos) {
@@ -169,7 +262,7 @@ void handleLine(const std::string &ln) {
         { std::istringstream is(ln.substr(9)); is >> bm; }
 
         EngineResultBlock cb = nil;
-        EngineLine out[MAXPV];
+        EngineLine out[MAXPV] = {};
         int count = 0;
         {
             std::lock_guard<std::mutex> lk(gReqMutex);
@@ -184,7 +277,7 @@ void handleLine(const std::string &ln) {
                 count++;
             }
 
-            if (count == 0) {
+            if (count == 0 && bm != "(none)" && bm != "0000" && !bm.empty()) {
                 EngineLine &l = out[0];
                 strncpy(l.move, bm.c_str(), sizeof(l.move) - 1);
                 l.move[sizeof(l.move) - 1] = '\0';
@@ -226,49 +319,43 @@ extern "C" void EngineStart(void) {
 }
 
 extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done) {
-    EngineStart();
+    Position position;
+    StateInfo state;
+    if (!loadPosition(fen, position, state)) { if (done) done(nullptr, 0); return; }
     if (multipv < 1) multipv = 1; if (multipv > MAXPV) multipv = MAXPV;
+    if (depth < 1) depth = 1; if (depth > 128) depth = 128;
+    if (elo < 400) elo = 400; if (elo > 3500) elo = 3500;
 
-    std::lock_guard<std::mutex> lk(gReqMutex);
-
-    while (gQueue.size() >= 4) gQueue.pop_front();
-    gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });
-    startNext_locked();
+    EngineResultBlock cancelled = nil;
+    {
+        std::lock_guard<std::mutex> lk(gReqMutex);
+        if (gQueue.size() >= 4) {
+            cancelled = gQueue.front().cb;
+            gQueue.pop_front();
+        }
+        gQueue.push_back(Req{ position.fen(), depth, elo, multipv, [done copy] });
+        startNext_locked();
+    }
+    if (cancelled) cancelled(nullptr, 0);
 }
 
 extern "C" bool StockfishFenLegal(const char *fen) {
-    EngineStart();
-    for (int i = 0; i < 500 && !gEngineReady.load(); i++)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!gEngineReady.load()) return false;
-
     Position pos;
     StateInfo si;
-    try {
-        pos.set(std::string(fen), false, &si);
-    } catch (...) {
-        return false;
-    }
-    if (!pos.pieces(WHITE, KING) || !pos.pieces(BLACK, KING)) return false;
-    Color us = pos.side_to_move();
-    Square oksq = pos.square<KING>(~us);
-    if (pos.attackers_to(oksq) & pos.pieces(us)) return false;
-    return true;
+    return loadPosition(fen, pos, si);
+}
+
+extern "C" bool StockfishInCheck(const char *fen) {
+    Position pos;
+    StateInfo si;
+    return loadPosition(fen, pos, si) && pos.checkers();
 }
 
 extern "C" int StockfishLegalMoves(const char *fen, char *out, int maxMoves) {
-    EngineStart();
-    for (int i = 0; i < 500 && !gEngineReady.load(); i++)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!gEngineReady.load()) return 0;
-
+    if (!out || maxMoves <= 0 || maxMoves > 256) return 0;
     Position pos;
     StateInfo si;
-    try {
-        pos.set(std::string(fen), false, &si);
-    } catch (...) {
-        return 0;
-    }
+    if (!loadPosition(fen, pos, si)) return 0;
 
     int n = 0;
     for (const auto &m : MoveList<LEGAL>(pos)) {

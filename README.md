@@ -62,7 +62,7 @@ cd sf/src && make net && cd ../..
 cd sf/src
 SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 CXX=$(xcrun -sdk iphoneos -f clang++)
-for f in $(find . -name '*.cpp'); do
+for f in $(find . -name '*.cpp' ! -path './universal/*'); do
   $CXX -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
        -std=c++17 -O3 -DNDEBUG -fno-exceptions \
        -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 -I. -w \

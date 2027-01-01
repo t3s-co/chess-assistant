@@ -7,7 +7,13 @@
 #import <string>
 #import <unordered_map>
 #import <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <atomic>
 
+static std::recursive_mutex gMaiaMutex;
+static std::atomic<bool> gMaiaReady{false};
 static MLModel *gMaiaModel = nil;
 static std::vector<std::string> gMoves;
 static std::unordered_map<std::string, int> gMoveIdx;
@@ -49,6 +55,7 @@ static std::string mirrorUci(const std::string &u) {
 }
 
 static bool parseFenBoard(const char *fen, char board[64], int *sideBlack) {
+    if (!fen) return false;
     for (int i = 0; i < 64; i++) board[i] = 0;
     const char *p = fen;
     int sq = 56;
@@ -129,11 +136,14 @@ static MLMultiArray *scalarInt32(int v) {
 }
 
 extern "C" bool MaiaLoad(const char *mlpackagePath) {
+    std::lock_guard<std::recursive_mutex> lock(gMaiaMutex);
     if (gMaiaModel) return true;
+    if (!mlpackagePath || !*mlpackagePath) return false;
     buildMoveTables();
 
     @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String:mlpackagePath];
+        if (!path) return false;
         NSURL *url = [NSURL fileURLWithPath:path];
         if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
 
@@ -146,12 +156,13 @@ extern "C" bool MaiaLoad(const char *mlpackagePath) {
         MLModel *m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:&err];
         if (!m || err) return false;
         gMaiaModel = m;
+        gMaiaReady.store(true);
     }
     return gMaiaModel != nil;
 }
 
 extern "C" bool MaiaAvailable(void) {
-    return gMaiaModel != nil;
+    return gMaiaReady.load();
 }
 
 static bool MaiaLoadFromDir(NSString *dir) {
@@ -166,6 +177,7 @@ static bool MaiaLoadFromDir(NSString *dir) {
         MLModel *m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:&err];
         if (!m || err) return false;
         gMaiaModel = m;
+        gMaiaReady.store(true);
     }
     return gMaiaModel != nil;
 }
@@ -173,6 +185,7 @@ static bool MaiaLoadFromDir(NSString *dir) {
 // Reconstruct the mlpackage from sections embedded in our own dylib and load it
 // from the app's temp dir — works even when the app sandbox can't read /var/jb.
 extern "C" bool MaiaLoadEmbedded(void) {
+    std::lock_guard<std::recursive_mutex> lock(gMaiaMutex);
     if (gMaiaModel) return true;
     buildMoveTables();
 
@@ -209,23 +222,17 @@ extern "C" bool MaiaLoadEmbedded(void) {
 }
 
 extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBlock done) {
-    MaiaResult res;
-    res.move[0] = '\0';
-    res.winPct = 0;
-    res.whiteEval = 0;
-    res.ok = false;
+    std::lock_guard<std::recursive_mutex> lock(gMaiaMutex);
+    MaiaResult res = {};
 
-    if (!gMaiaModel) { if (done) done(res); return; }
-
-    std::string fenStr(fen);
-    int sideBlack = 0;
-    {
-        char b[64]; parseFenBoard(fen, b, &sideBlack);
-    }
+    if (!gMaiaModel || !fen) { if (done) done(res); return; }
 
     char legalBuf[256 * 6];
     int legalCount = StockfishLegalMoves(fen, legalBuf, 256);
     if (legalCount <= 0) { if (done) done(res); return; }
+    int sideBlack = 0;
+    char board[64];
+    parseFenBoard(fen, board, &sideBlack);
 
     @autoreleasepool {
         MLMultiArray *tokens = buildTokens(fen, sideBlack);
@@ -251,7 +258,8 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
 
         MLMultiArray *moveLogits = [out featureValueForName:@"move_logits"].multiArrayValue;
         MLMultiArray *valueLogits = [out featureValueForName:@"value_logits"].multiArrayValue;
-        if (!moveLogits) { if (done) done(res); return; }
+        if (!moveLogits || moveLogits.count != (NSInteger)gMoves.size()
+            || !valueLogits || valueLogits.count != 3) { if (done) done(res); return; }
 
         struct Cand { double logit; std::string uci; };
         std::vector<Cand> cands;
@@ -261,6 +269,7 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
             auto it = gMoveIdx.find(modelUci);
             if (it == gMoveIdx.end()) continue;
             double v = [[moveLogits objectAtIndexedSubscript:it->second] doubleValue];
+            if (!std::isfinite(v)) { if (done) done(res); return; }
             cands.push_back({v, uci});
         }
         if (cands.empty()) { if (done) done(res); return; }
@@ -287,6 +296,10 @@ extern "C" void MaiaGo(const char *fen, int selfElo, int oppoElo, MaiaResultBloc
             l[0] = [[valueLogits objectAtIndexedSubscript:0] doubleValue];
             l[1] = [[valueLogits objectAtIndexedSubscript:1] doubleValue];
             l[2] = [[valueLogits objectAtIndexedSubscript:2] doubleValue];
+            if (!std::isfinite(l[0]) || !std::isfinite(l[1]) || !std::isfinite(l[2])) {
+                if (done) done(MaiaResult{});
+                return;
+            }
             double mx = fmax(l[0], fmax(l[1], l[2]));
             double e0 = exp(l[0] - mx), e1 = exp(l[1] - mx), e2 = exp(l[2] - mx);
             double s = e0 + e1 + e2;

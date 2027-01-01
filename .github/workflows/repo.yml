@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,21 +33,15 @@ jobs:
           if gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir site/debs --clobber 2>/dev/null; then
             ls -la site/debs
           else
-            echo "No .deb found in latest release - skipping APT repo update"
-            # Create empty Packages file so the rest of the workflow doesn't fail
-            echo "" > site/debs/Packages
-            touch site/debs/Packages.gz
-            exit 0
+            echo "::error::No .deb available; preserving the deployed APT repository"
+            exit 1
           fi
 
       - name: Build APT index
         run: |
           cd site
-          if [ -f debs/*.deb ] 2>/dev/null; then
-            dpkg-scanpackages --multiversion debs > Packages
-          else
-            echo "" > Packages
-          fi
+          compgen -G 'debs/*.deb' > /dev/null || { echo "::error::No .deb packages to index"; exit 1; }
+          dpkg-scanpackages --multiversion debs > Packages
           gzip -9kf Packages
           date_now="$(date -Ru | sed 's/+0000/GMT/')"
           {
@@ -57,7 +52,7 @@ jobs:
             echo "Codename: ios"
             echo "Architectures: iphoneos-arm64"
             echo "Components: main"
-            echo "Description: On-device Stockfish 16 + Maia 3 assistant for Chess.com"
+            echo "Description: On-device Stockfish 18 + Maia 3 assistant for Chess.com"
             echo "Date: $date_now"
           } > Release
           for algo in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum; do

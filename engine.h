@@ -21,6 +21,8 @@ int StockfishLegalMoves(const char *fen, char *out, int maxMoves);
 
 bool StockfishFenLegal(const char *fen);
 
+bool StockfishInCheck(const char *fen);
+
 #ifdef __cplusplus
 }
 #endif

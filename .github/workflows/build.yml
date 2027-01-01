@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: chess-publish
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: macos-15
@@ -41,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "layout/Library/Application Support/Chess"
-          # Try to download from maia-model release; fallback to embedded model if release doesn't exist
+          # Maia is optional; embed only the files from a successful download.
           if gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip 2>/dev/null; then
             unzip -q model.zip -d "layout/Library/Application Support/Chess"
             chmod -R a+rX "layout/Library/Application Support/Chess"
@@ -53,10 +57,7 @@ jobs:
             ls -la maia_mfst.json maia_model.bin maia_wghts.bin
             echo "Maia model downloaded from release"
           else
-            echo "Maia model release not found - embedded model will be used at runtime"
-            # Create empty placeholder files so the build doesn't fail
-            echo '{}' > maia_mfst.json
-            touch maia_model.bin maia_wghts.bin
+            echo "::warning::Maia model unavailable; building with Stockfish only"
           fi
 
       - name: Setup Theos
@@ -80,4 +81,3 @@ jobs:
             --title "Chess Assistant (rolling build)" \
             --notes "Rolling dev build. Use the v2.5.2 release for the stable download." \
             --prerelease
-          gh release upload v2.5.2 "$DEB" --clobber || true
