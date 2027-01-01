@@ -43,11 +43,30 @@ static uint64_t gFetchID = 0;
 static uint64_t gAccuracyRevision = 0;
 static void observePosition(NSString *fen);
 static void invalidateSuggestions(void);
+static void refreshAssistance(void);
 static NSDate   *gLastFetch = nil;
 static __weak id gOnlineGame = nil;
 static NSDate   *gLoadTime = nil;
-static NSInteger gMyColor = -1;
-static NSInteger gTeamPref = -1; // -1=Auto, 0=White, 1=Black
+static NSInteger gMyColor = -1; // Detected player colour, independent of assistance settings.
+static __weak UIView *gColorBoard = nil;
+static __weak id gColorGame = nil;
+static NSInteger gTeamPref = -1; // -1=Auto, 0=White, 1=Black, 2=Both
+
+static int assistanceColorForSide(int side) {
+    if (gTeamPref == 2) return side;
+    if (gTeamPref == 0 || gTeamPref == 1) return (int)gTeamPref;
+    return (int)gMyColor;
+}
+
+static BOOL shouldAssistSide(int side) {
+    if (side != 0 && side != 1) return NO;
+    int color = assistanceColorForSide(side);
+    return color < 0 || color == side;
+}
+static int gEvalColor = 0;
+static double evalForColor(double whiteEval, int color) {
+    return color == 1 ? -whiteEval : whiteEval;
+}
 static double    gLastEval = 0;
 static BOOL      gHasEval  = NO;
 static int       gForcedFlip = -1;
@@ -168,6 +187,7 @@ static void loadPrefs(void) {
     if (gAutoPlaySecondBestPct < 0) gAutoPlaySecondBestPct = 0;
     if (gAutoPlaySecondBestPct > 50) gAutoPlaySecondBestPct = 50;
     if ([d objectForKey:PREF_TEAM]) gTeamPref = [d integerForKey:PREF_TEAM];
+    if (gTeamPref < -1 || gTeamPref > 2) gTeamPref = -1;
     if (gArrowCount < 1) gArrowCount = 1; if (gArrowCount > 3) gArrowCount = 3;
 }
 
@@ -175,7 +195,8 @@ static double evalToWinPct(double pawns, BOOL isMate, int mateIn) {
     if (isMate) return mateIn > 0 ? 100.0 : 0.0;
     double cp = pawns * 100.0;
     double w = 50.0 + 50.0 * (2.0 / (1.0 + exp(-0.00368208 * cp)) - 1.0);
-    if (w < 0) w = 0; if (w > 100) w = 100;
+    if (w < 0) w = 0;
+    if (w > 100) w = 100;
     return w;
 }
 
@@ -196,7 +217,7 @@ static void updateEvalBar(void);
 static void removeEvalBar(void);
 
 static NSString *formatEvalLabel(double evalUs, BOOL isMate, int mateIn) {
-    if (isMate) return [NSString stringWithFormat:@"M%d", abs(mateIn)];
+    if (isMate) return [NSString stringWithFormat:@"%@M%d", mateIn < 0 ? @"-" : @"", abs(mateIn)];
     if (gShowWinPct) return [NSString stringWithFormat:@"%.0f%%", evalToWinPct(evalUs, NO, 0)];
     return [NSString stringWithFormat:@"%+.1f", evalUs];
 }
@@ -664,9 +685,11 @@ static void drawArrowsOnBoard(NSArray *arrows, UIView *board, BOOL flipped) {
 
 static void reassertArrow(UIView *board) {
     if (!gCurrentArrows.count || !board || !board.window) return;
-    CALayer *first = gArrowLayers.firstObject;
-    if (first && first.superlayer == board.layer) return;
-    drawArrowsCore(board, gArrowFlipped);
+    BOOL allAttached = gArrowLayers.count > 0;
+    for (CALayer *layer in gArrowLayers) {
+        if (layer.superlayer != board.layer) { allAttached = NO; break; }
+    }
+    if (!allAttached) drawArrowsCore(board, gArrowFlipped);
 }
 
 static void showSettingsMenu(void);
@@ -996,7 +1019,7 @@ static void showSettingsMenu(void) {
         actionWithTitle:[NSString stringWithFormat:@"📊 Eval: %@", gShowWinPct ? @"Win %" : @"Centipawn"]
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *_) {
-            gShowWinPct = !gShowWinPct; savePrefs();
+            gShowWinPct = !gShowWinPct; savePrefs(); refreshAssistance();
             dbg([NSString stringWithFormat:@"Eval display: %@", gShowWinPct ? @"win%" : @"cp"]);
             reopenSettings();
         }]];
@@ -1476,7 +1499,9 @@ static void clampGeloToActiveRange(void) {
         [_stack addArrangedSubview:hdr];
 
         NSString *teamStr;
-        if (gTeamPref >= 0) {
+        if (gTeamPref == 2) {
+            teamStr = @"Both sides";
+        } else if (gTeamPref >= 0) {
             teamStr = [NSString stringWithFormat:@"%@ (forced)", gTeamPref == 0 ? @"White" : @"Black"];
         } else {
             teamStr = gMyColor == 0 ? @"White" : (gMyColor == 1 ? @"Black" : @"Auto");
@@ -1535,13 +1560,13 @@ static void clampGeloToActiveRange(void) {
         // ---- TEAM ----
         [_stack addArrangedSubview:[self sectionLabel:@"Team"]];
 
-        UISegmentedControl *teamSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"White", @"Black"]];
-        teamSeg.selectedSegmentIndex = gTeamPref + 1; // -1->0, 0->1, 1->2
+        UISegmentedControl *teamSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"White", @"Black", @"Both"]];
+        teamSeg.selectedSegmentIndex = gTeamPref + 1;
         [self styleSeg:teamSeg];
         [teamSeg addTarget:self action:@selector(teamSeg:) forControlEvents:UIControlEventValueChanged];
 
         UIStackView *teamCol = [[UIStackView alloc] initWithArrangedSubviews:@[
-            [self rowTitle:@"Play As" control:teamSeg]]];
+            [self rowTitle:@"Assist" control:teamSeg]]];
         teamCol.axis = UILayoutConstraintAxisVertical; teamCol.spacing = 8;
         [_stack addArrangedSubview:[self group:teamCol]];
 
@@ -1686,27 +1711,16 @@ static void clampGeloToActiveRange(void) {
         [self.window.rootViewController presentViewController:w animated:YES completion:nil];
     }
 }
-- (void)evalSeg:(UISegmentedControl *)s { gShowWinPct = (s.selectedSegmentIndex == 1); savePrefs(); invalidateSuggestions(); }
+- (void)evalSeg:(UISegmentedControl *)s { gShowWinPct = (s.selectedSegmentIndex == 1); savePrefs(); refreshAssistance(); }
 - (void)arrSeg:(UISegmentedControl *)s { gArrowCount = s.selectedSegmentIndex + 1; savePrefs(); invalidateSuggestions(); }
 - (void)thickSeg:(UISegmentedControl *)s {
     gArrowThick = s.selectedSegmentIndex == 0 ? 0.7 : (s.selectedSegmentIndex == 2 ? 1.4 : 1.0);
     savePrefs(); redrawArrows();
 }
 - (void)teamSeg:(UISegmentedControl *)s {
-    gTeamPref = s.selectedSegmentIndex - 1; // 0->-1(Auto), 1->0(White), 2->1(Black)
+    gTeamPref = s.selectedSegmentIndex - 1;
     savePrefs();
-    gMyColor = -1; // Reset detected color so it re-detects with new preference
-    invalidateSuggestions();
-    // Clear board references so next enginePollTick re-detects board and color
-    gBoardView = nil;
-    gDrawBoard = nil;
-    gBotBoard = nil;
-    gPuzzleBoard = nil;
-    gOnlineDrawBoard = nil;
-    gOnlineGame = nil;
-    gBotSeen = nil;
-    gOnlineSeen = nil;
-    gLastAutoPlayed = nil;
+    refreshAssistance();
     [self populate];
 }
 - (void)swEvalBar:(UISwitch *)s {
@@ -1809,8 +1823,7 @@ static void clampGeloToActiveRange(void) {
     gAutoPlaySecondBestPct = 10;
     gElo          = 1000;
     gTeamPref     = -1; // Reset to auto
-    invalidateSuggestions();
-    gLastAutoPlayed = nil;
+    refreshAssistance();
     savePrefs();
     resetAccuracy();
     dbg(@"preset: preferred (ban-safe) applied");
@@ -1968,11 +1981,12 @@ static void updateEvalBar(void) {
     if (gBarIsMate) {
         BOOL whiteMates = gBarMateWhite > 0;
         frac = whiteMates ? 0.95 : 0.05;
-        txt = [NSString stringWithFormat:@"%@M%d", whiteMates ? @"" : @"-", abs(gBarMateWhite)];
+        int mate = gEvalColor == 1 ? -gBarMateWhite : gBarMateWhite;
+        txt = formatEvalLabel(0, YES, mate);
     } else {
         double wp = evalToWinPct(gBarWhiteEval, NO, 0);
         frac = MIN(0.97, MAX(0.03, wp / 100.0));
-        txt = [NSString stringWithFormat:@"%+.1f", gBarWhiteEval];
+        txt = formatEvalLabel(evalForColor(gBarWhiteEval, gEvalColor), NO, 0);
     }
     UIColor *txtColor = frac >= 0.5 ? UIColor.blackColor : UIColor.whiteColor;
 
@@ -2027,16 +2041,20 @@ static BOOL detectBoardFlipped(UIView *board) {
 
 #pragma mark - Auto Play (synthetic touches)
 
-static void setMyColor(NSInteger c, NSString *src) {
-    // Respect team preference: if user has manually selected a team, use that instead of auto-detection
-    NSInteger finalColor = c;
-    if (gTeamPref >= 0) {
-        finalColor = gTeamPref; // 0 = White, 1 = Black
+static void setMyColor(NSInteger c, UIView *board, BOOL authoritative, NSString *src) {
+    if (c != 0 && c != 1) return;
+    if (board != gColorBoard || gOnlineGame != gColorGame) {
+        gColorBoard = board;
+        gColorGame = gOnlineGame;
+        gMyColor = -1;
     }
-    if (gMyColor != finalColor) {
-        dbg([NSString stringWithFormat:@"COLOR %ld -> %ld  (%@)%@", (long)gMyColor, (long)finalColor, src, gTeamPref >= 0 ? @" [PREF]" : @""]);
-    }
-    gMyColor = finalColor;
+    // Board orientation is only a fallback for the player's initial colour.
+    if (gMyColor >= 0 && !authoritative) return;
+    if (gMyColor == c) return;
+    dbg([NSString stringWithFormat:@"PLAYER COLOR %ld -> %ld (%@)", (long)gMyColor, (long)c, src]);
+    gMyColor = c;
+    resetAccuracy();
+    invalidateSuggestions();
 }
 
 static int fenSideToMove(NSString *fen) {
@@ -2162,7 +2180,7 @@ static void chFakeTouchFire(CGPoint ptInWin, UIWindow *win, UITouchPhase phase) 
 static BOOL playMoveOnBoard(NSString *uci, NSString *fenSnap, UIView *preferredBoard) {
     if (!gEnabled || !gAutoPlay) return NO;
     if (![fenSnap isEqualToString:gObservedFen]) return NO;
-    if (fenSideToMove(fenSnap) != gMyColor) return NO;
+    if (!shouldAssistSide(fenSideToMove(fenSnap))) return NO;
 
     UIView *board = preferredBoard;
     if (!board || !board.window || !isBoardOnScreen(board)) {
@@ -2196,11 +2214,14 @@ static BOOL playMoveOnBoard(NSString *uci, NSString *fenSnap, UIView *preferredB
     dbg([NSString stringWithFormat:@"autoplay: %@", uci]);
     showQualityToast(@"▶ Auto Play", CH_ACCENT);
 
+    uint64_t revision = gPositionRevision;
     chFakeTouchFire(fromWin, win, UITouchPhaseBegan);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         chFakeTouchFire(fromWin, win, UITouchPhaseEnded);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (!gEnabled || !gAutoPlay || ![fenSnap isEqualToString:gObservedFen] || !isBoardOnScreen(board)) return;
+            if (!gEnabled || !gAutoPlay || revision != gPositionRevision ||
+                !shouldAssistSide(fenSideToMove(fenSnap)) ||
+                ![fenSnap isEqualToString:gObservedFen] || !isBoardOnScreen(board)) return;
             chFakeTouchFire(toWin, win, UITouchPhaseBegan);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 chFakeTouchFire(toWin, win, UITouchPhaseEnded);
@@ -2222,7 +2243,7 @@ static void attemptAutoPlay(NSString *move, NSString *fen, UIView *board,
                             int side, uint64_t revision, int retries) {
     if (!gAutoPlay || !gEnabled || gPuzzleCtx || revision != gPositionRevision) return;
     if (![fen isEqualToString:gObservedFen] || [fen isEqualToString:gLastAutoPlayed]) return;
-    if (side != gMyColor) return;
+    if (!shouldAssistSide(side)) return;
     if (playMoveOnBoard(move, fen, board)) {
         gLastAutoPlayed = [fen copy];
         return;
@@ -2243,9 +2264,9 @@ static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap
     if (bestmove.length == 5 && [bestmove characterAtIndex:4] != 'q') return;
     if (!fenSnap.length || [fenSnap isEqualToString:gLastAutoPlayed]) return;
 
-    if (gMyColor < 0) { dbg(@"autoplay: color unknown, skip"); return; }
     int snapSide = fenSideToMove(fenSnap);
-    if (snapSide < 0 || snapSide != gMyColor) { dbg(@"autoplay: not our turn, skip"); return; }
+    if (assistanceColorForSide(snapSide) < 0) { dbg(@"autoplay: color unknown, skip"); return; }
+    if (!shouldAssistSide(snapSide)) { dbg(@"autoplay: not assisted turn, skip"); return; }
 
     NSString *chosen = bestmove;
     if (gAutoPlaySecondBest && altMove.length >= 4 && ![altMove isEqualToString:bestmove]) {
@@ -2270,11 +2291,12 @@ static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap
 }
 
 static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMate, int mateIn,
-                              double rawEval, UIView *drawBoard) {
+                              double rawEval, UIView *drawBoard, int displayColor) {
 
-    double evalForUs = rawEval;
-    if (gMyColor == 1) evalForUs = -rawEval;
-    if (isMate && gMyColor == 1) mateIn = -mateIn;
+    int whiteMate = mateIn;
+    double evalForUs = evalForColor(rawEval, displayColor);
+    if (isMate && displayColor == 1) mateIn = -mateIn;
+    gEvalColor = displayColor;
 
     gLastEval = isMate ? (mateIn > 0 ? 999 : -999) : evalForUs;
     gHasEval = YES;
@@ -2282,14 +2304,14 @@ static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMa
     // eval bar data (white perspective)
     gBarWhiteEval = rawEval;
     gBarIsMate = isMate;
-    gBarMateWhite = isMate ? ((gMyColor == 1) ? -mateIn : mateIn) : 0;
+    gBarMateWhite = isMate ? whiteMate : 0;
     gBarHave = YES;
 
     NSString *evalStr = @"";
     NSString *btnText = @"♟";
     if (isMate) {
-        evalStr = [NSString stringWithFormat:@" M%d", abs(mateIn)];
-        btnText = [NSString stringWithFormat:@"M%d", abs(mateIn)];
+        btnText = formatEvalLabel(evalForUs, YES, mateIn);
+        evalStr = [@" " stringByAppendingString:btnText];
     } else if (gShowWinPct) {
         double wp = evalToWinPct(evalForUs, NO, 0);
         evalStr = [NSString stringWithFormat:@" %.0f%%", wp];
@@ -2309,7 +2331,8 @@ static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMa
         if ([c isKindOfClass:[NSDictionary class]]) altMove = c[@"move"];
     }
     if (!board || !board.window) board = gDrawBoard ?: gBoardView;
-    if (board) {
+    BOOL assistTurn = shouldAssistSide(fenSideToMove(gLastFen));
+    if (board && assistTurn) {
         BOOL flipped = detectBoardFlipped(board);
         double arrowEval = isMate ? (mateIn > 0 ? 99 : -99) : evalForUs;
         NSMutableArray *arrows = [NSMutableArray array];
@@ -2323,11 +2346,11 @@ static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMa
             rank++;
         }
         drawArrowsOnBoard(arrows, board, flipped);
-        updateEvalBar();
     } else {
-        dbg(@"no board ref for arrow");
+        clearArrow();
     }
-    tryAutoPlay(bestmove, altMove, gLastFen, board);
+    updateEvalBar();
+    if (assistTurn) tryAutoPlay(bestmove, altMove, gLastFen, board);
 }
 
 static BOOL fenHasBothKings(NSString *fen) {
@@ -2514,34 +2537,15 @@ static NSString *buildPGN(void) {
     }
 }
 
-static int humanizedPickIndex(const EngineLine *lines, int count, int elo) {
-    if (count < 2 || elo >= 2000) return 0;
-    if (!lines[0].hasScore || lines[0].isMate) return 0;
-
-    double T = (2000.0 - (double)elo) / 6.0;
-    if (T < 1.0) return 0;
-    double maxLoss = 60.0 + (2000.0 - (double)elo) * 0.60;
-    if (maxLoss > 900.0) maxLoss = 900.0;
-
-    int n = count > 8 ? 8 : count;
-    double w[8]; double sum = 0;
-    for (int i = 0; i < n; i++) {
-        w[i] = 0;
-        if (!lines[i].hasScore || lines[i].isMate) continue;
-        double loss = (double)(lines[0].score - lines[i].score);
-        if (loss < 0) loss = 0;
-        if (loss > maxLoss) continue;
-        w[i] = exp(-loss / T);
-        sum += w[i];
-    }
-    if (sum <= 0) return 0;
-    double r = ((double)arc4random_uniform(1000000) / 1000000.0) * sum;
-    double acc = 0;
-    for (int i = 0; i < n; i++) { acc += w[i]; if (w[i] > 0 && r <= acc) return i; }
-    return 0;
-}
-
 static void fetchMove(NSString *fen);
+
+static void refreshAssistance(void) {
+    NSString *fen = [gObservedFen copy];
+    invalidateSuggestions();
+    gLastAutoPlayed = nil;
+    updateFloatBtn(@"...");
+    if (fen.length) fetchMove(fen);
+}
 
 static BOOL finishFetch(NSString *fen, uint64_t revision, uint64_t requestID) {
     if (requestID != gFetchID) return NO;
@@ -2562,6 +2566,9 @@ static void fetchMove(NSString *fen) {
     if (!fenHasBothKings(fen)) return;
     if (!StockfishFenLegal([fen UTF8String])) { dbg(@"skip illegal pos"); return; }
     observePosition(fen);
+    int side = fenSideToMove(fen);
+    if (gMyColor >= 0 && side != gMyColor) analyzeUserMove(fen);
+    if (!shouldAssistSide(side)) clearArrow();
     if (gFetching && gLastFetch && [[NSDate date] timeIntervalSinceDate:gLastFetch] > 5.0) {
         gFetching = NO;
         gLastFen = nil;
@@ -2578,7 +2585,8 @@ static void fetchMove(NSString *fen) {
     uint64_t accuracyRevision = gAccuracyRevision;
     int requestedElo = (int)gElo;
     int requestedArrows = (int)gArrowCount;
-    int requestedColor = (int)gMyColor;
+    int requestedColor = assistanceColorForSide(side);
+    BOOL trackPlayerTurn = side == gMyColor;
 
     __block UIView *drawBoard = gDrawBoard ?: gBoardView;
 
@@ -2600,12 +2608,12 @@ static void fetchMove(NSString *fen) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!finishFetch(snap, revision, requestID)) return;
                     if (!bm.length) { dbg(@"maia no move"); return; }
-                    applyEngineResult(bm, extras, NO, 0, rawWhite, drawBoard);
+                    applyEngineResult(bm, extras, NO, 0, rawWhite, drawBoard, requestedColor);
                 });
             });
         });
 
-        if (gTrackQuality) {
+        if (gTrackQuality && trackPlayerTurn) {
             NSInteger gdepth = MAX(14, eloToDepth(gElo));
             EngineGo([fen UTF8String], (int)gdepth, (int)gElo, 2,
                      ^(const EngineLine *lines, int count) {
@@ -2637,13 +2645,11 @@ static void fetchMove(NSString *fen) {
          [fen substringToIndex:MIN(fen.length, 45)]]);
 
     int multipv = gTrackQuality ? MAX((int)gArrowCount, 2) : (int)gArrowCount;
-    if (gElo < 1600) multipv = MAX(multipv, 8);
-    else if (gElo < 2000) multipv = MAX(multipv, 4);
     EngineGo([fen UTF8String], (int)depth, (int)gElo, multipv,
              ^(const EngineLine *lines, int count) {
 
-        int pick = (count > 0) ? humanizedPickIndex(lines, count, requestedElo) : 0;
-        if (pick > 0) dbg([NSString stringWithFormat:@"humanized: played #%d of %d", pick + 1, count]);
+        // Candidate lines are ranked by the engine; assistance always shows its best line.
+        int pick = 0;
         NSString *bm = (count > 0) ? [NSString stringWithUTF8String:lines[pick].move] : nil;
         BOOL hasScore = (count > 0) ? lines[pick].hasScore : NO;
         BOOL lmate = (count > 0) ? lines[pick].isMate : NO;
@@ -2683,8 +2689,8 @@ static void fetchMove(NSString *fen) {
                 if (lmate) { mate = YES; mateIn = stmWhite ? lscore : -lscore; }
                 else { double cp = lscore / 100.0; rawWhite = stmWhite ? cp : -cp; }
             }
-            applyEngineResult(bm, extras, mate, mateIn, rawWhite, drawBoard);
-            if (gTrackQuality && accuracyRevision == gAccuracyRevision)
+            applyEngineResult(bm, extras, mate, mateIn, rawWhite, drawBoard, requestedColor);
+            if (gTrackQuality && trackPlayerTurn && accuracyRevision == gAccuracyRevision)
                 noteUserEval(snap, bestWhite, bestValid, secondWhite, have2nd);
         });
     });
@@ -2871,20 +2877,8 @@ static void enginePollTick(void) {
                 if (fen.length) {
                     parseFEN(fen);
                     observePosition(fen);
-                    // Determine which side the engine should play for based on team preference
-                    NSInteger engineSide;
-                    if (gTeamPref >= 0) {
-                        engineSide = gTeamPref; // User forced a team
-                    } else {
-                        engineSide = gMyColor; // Auto-detected
-                    }
-                    if (engineSide >= 0 && engineSide != gSide) {
-                        clearArrow();
-                        analyzeUserMove(fen);
-                    } else {
-                        gForcedFlip = -1;
-                        fetchMove(fen);
-                    }
+                    gForcedFlip = -1;
+                    fetchMove(fen);
                 }
             }
         } @catch (NSException *e) {}
@@ -2898,15 +2892,6 @@ static void enginePollTick(void) {
             gLastEngineFEN = [sfn copy];
             parseFEN(sfn);
             observePosition(sfn);
-
-            // Determine which side the engine should play for based on team preference
-            NSInteger engineSide;
-            if (gTeamPref >= 0) {
-                engineSide = gTeamPref; // User forced a team
-            } else {
-                engineSide = gMyColor; // Auto-detected
-            }
-            if (engineSide >= 0 && engineSide != gSide) { analyzeUserMove(sfn); return; }
 
             dbg([NSString stringWithFormat:@"SWIFT FEN: %@",
                  [sfn substringToIndex:MIN(sfn.length, 55)]]);
@@ -2931,15 +2916,6 @@ static void enginePollTick(void) {
                 gLastEngineFEN = [decoded copy];
                 parseFEN(decoded);
                 observePosition(decoded);
-
-                // Determine which side the engine should play for based on team preference
-                NSInteger engineSide;
-                if (gTeamPref >= 0) {
-                    engineSide = gTeamPref; // User forced a team
-                } else {
-                    engineSide = gMyColor; // Auto-detected
-                }
-                if (engineSide >= 0 && engineSide != gSide) { analyzeUserMove(decoded); return; }
 
                 dbg([NSString stringWithFormat:@"SWIFT TCN→FEN: %@",
                      [decoded substringToIndex:MIN(decoded.length, 55)]]);
@@ -3034,8 +3010,6 @@ static void enginePollTick(void) {
     gLastEngineFEN = [fen copy];
     parseFEN(fen);
     observePosition(fen);
-
-    if (gMyColor >= 0 && gMyColor != gSide) return;
 
     dbg([NSString stringWithFormat:@"ENGINE FEN: %@",
          [fen substringToIndex:MIN(fen.length, 55)]]);
@@ -3238,6 +3212,7 @@ static NSString *buildBotFEN(UIView *board, int *outUserColor) {
     if (![pl isEqualToString:gLastBotPlacement]) {
         if (gPuzzleCtx) {
         } else if ([pl isEqualToString:startpos]) {
+            gColorBoard = nil;
             gBotSide = 0;
             gBotCastlingRights = 15;
             gBotEp = -1;
@@ -3331,19 +3306,14 @@ static BOOL processBotBoard(UIView *board) {
     NSString *fen = buildBotFEN(board, &userColor);
     if (!fen) return YES;
 
-    setMyColor(userColor, @"processBotBoard");
+    setMyColor(userColor, board, NO, @"processBotBoard");
     static NSString *sLastBotFen = nil;
     if (![fen isEqualToString:sLastBotFen]) {
         sLastBotFen = [fen copy];
         dbg([NSString stringWithFormat:@"BOT FEN: %@", fen]);
     }
     observePosition(fen);
-    if (gBotSide == gMyColor) {
-        fetchMove(fen);
-    } else {
-        clearArrow();
-        analyzeUserMove(fen);
-    }
+    fetchMove(fen);
     return YES;
 }
 
@@ -3465,14 +3435,7 @@ static BOOL drivePuzzle(UIView *board) {
     if (!pf.length) return NO;
     parseFEN(pf);
     observePosition(pf);
-    // Determine which side the engine should play for based on team preference
-    NSInteger engineSide;
-    if (gTeamPref >= 0) {
-        engineSide = gTeamPref; // User forced a team
-    } else {
-        engineSide = gSide; // Auto-detected
-    }
-    setMyColor(engineSide, @"drivePuzzle");
+    setMyColor(gSide, board, NO, @"drivePuzzle");
     static NSString *sLastPuzzleFen = nil;
     if (![pf isEqualToString:sLastPuzzleFen]) {
         sLastPuzzleFen = [pf copy];
@@ -3480,13 +3443,7 @@ static BOOL drivePuzzle(UIView *board) {
     }
     gForcedFlip = -1;
     gDrawBoard = board;
-    // Only fetch move if it's our side's turn
-    if (engineSide >= 0 && engineSide == gSide) {
-        fetchMove(pf);
-    } else {
-        clearArrow();
-        analyzeUserMove(pf);
-    }
+    fetchMove(pf);
     return YES;
 }
 
@@ -3509,7 +3466,7 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
     if (gLastLayoutCheck && [now timeIntervalSinceDate:gLastLayoutCheck] < 0.5) return;
     gLastLayoutCheck = now;
 
-    if (processBotBoard(boardSelf)) gBotSeen = [NSDate date];
+    if (processBotBoard(boardSelf)) { gBotSeen = [NSDate date]; return; }
 
     @try {
         typedef id (*IdGetter)(id, SEL);
@@ -3530,15 +3487,15 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
                 dbg([NSString stringWithFormat:@"myPieceColor raw=%ld", (long)raw]);
             }
 
-            if (raw == 1) setMyColor(0, [NSString stringWithFormat:@"myPieceColor raw=1 %@", NSStringFromClass([self class])]);
-            else if (raw == 2) setMyColor(1, [NSString stringWithFormat:@"myPieceColor raw=2 %@", NSStringFromClass([self class])]);
+            if (raw == 1) setMyColor(0, boardSelf, YES, [NSString stringWithFormat:@"myPieceColor raw=1 %@", NSStringFromClass([self class])]);
+            else if (raw == 2) setMyColor(1, boardSelf, YES, [NSString stringWithFormat:@"myPieceColor raw=2 %@", NSStringFromClass([self class])]);
             else if (raw == 0) {
 
                 SEL flipSel = NSSelectorFromString(@"isFlipped");
                 if ([self respondsToSelector:flipSel]) {
                     typedef BOOL (*BoolGetter)(id, SEL);
                     BOOL flipped = ((BoolGetter)objc_msgSend)(self, flipSel);
-                    setMyColor(flipped ? 1 : 0, [NSString stringWithFormat:@"raw=0 isFlipped=%d %@", flipped, NSStringFromClass([self class])]);
+                    setMyColor(flipped ? 1 : 0, boardSelf, NO, [NSString stringWithFormat:@"raw=0 isFlipped=%d %@", flipped, NSStringFromClass([self class])]);
                 }
             }
         } else {
@@ -3547,12 +3504,8 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
             if ([self respondsToSelector:flipSel2]) {
                 typedef BOOL (*BoolGetter)(id, SEL);
                 BOOL flipped = ((BoolGetter)objc_msgSend)(self, flipSel2);
-                NSInteger newColor = flipped ? 1 : 0;
-                if (newColor != gMyColor) {
-                    setMyColor(newColor, [NSString stringWithFormat:@"isFlipped-only %@", NSStringFromClass([self class])]);
-                    dbg([NSString stringWithFormat:@"color via isFlipped: %@",
-                         flipped ? @"black" : @"white"]);
-                }
+                setMyColor(flipped ? 1 : 0, boardSelf, NO,
+                           [NSString stringWithFormat:@"isFlipped-only %@", NSStringFromClass([self class])]);
             } else {
                 static BOOL gLoggedNoColor = NO;
                 if (!gLoggedNoColor) {
@@ -3795,13 +3748,8 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
         if (!currentFEN) return;
 
         if (currentFEN.length) {
-
-            if (gMyColor >= 0 && gMyColor != gSide) {
-
-                dispatch_async(dispatch_get_main_queue(), ^{ clearArrow(); });
-                return;
-            }
             dbg([NSString stringWithFormat:@"FEN: %@", [currentFEN substringToIndex:MIN(currentFEN.length, 55)]]);
+            observePosition(currentFEN);
             gForcedFlip = -1;
 
             gDrawBoard = gOnlineDrawBoard ?: resolveDrawBoard(boardSelf);
@@ -3832,7 +3780,6 @@ static void processEncodedMoves(id self, NSString *encoded) {
         if (currentFEN.length) {
             parseFEN(currentFEN);
             observePosition(currentFEN);
-            if (gMyColor >= 0 && gMyColor != gSide) return;
             dbg([NSString stringWithFormat:@"FEN(setter): %@", [currentFEN substringToIndex:MIN(currentFEN.length, 55)]]);
             gForcedFlip = -1;
             dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(currentFEN); });

@@ -10,7 +10,8 @@ Two engines to pick from. Stockfish 18 is statically linked with its NNUE nets e
 
 - ELO slider from 400 to 3500, mapped to search depth plus skill level and UCI_LimitStrength
 - Up to 3 candidate arrows, each labeled with its own eval
-- Centipawn or win percentage on the floating button
+- Centipawn or win percentage on the floating button and evaluation bar, from the assisted colour's perspective
+- Assistance for Auto (your original side), White, Black, or Both; Both shows the side to move on every turn
 - Move Analysis grades every move you play from Brilliant to Blunder, tracks accuracy, and shows the full breakdown in the settings panel
 - Auto Play answers for you once your opponent moves. The delay is adjustable from 0 to 5 seconds with about a second of random jitter, and roughly 10% of the time it plays the second-best move so the choices look less mechanical. In puzzles it always plays the correct solution.
 - Long-press the floating ♟ button to pause or resume the assistant right away
@@ -43,7 +44,7 @@ Download the iOS 16 or 17 IPA from the [releases page](https://github.com/itzzac
 1. Open Chess.com and start any game.
 2. Tap the floating ♟ button to open the settings panel. Long-press it to pause or resume instantly.
 3. Set your ELO and turn on Maia, Auto Play or Move Analysis as you like. The ⚡ button applies safer settings for you.
-4. Arrows appear on the board when it's your turn. With Auto Play on, the move gets played for you.
+4. Choose Assist: Auto follows the side you started on; White or Black fixes assistance to that colour; Both shows suggestions for whichever side is to move. Scores keep updating on every turn. Stockfish arrows show its highest-ranked move at the selected search depth. With Auto Play on, the suggested move is played on assisted turns.
 
 Debug Log in the panel shows recent events such as FEN detection, engine responses and which hooks installed. FEN copies the current position.
 
