@@ -65,7 +65,7 @@ jobs:
 
       - name: Inject tweak into IPA
         run: |
-          cyan -i chess.ipa -o "$OUT" \
+          cyan --overwrite -i chess.ipa -o "$OUT" \
                -uwef chess-assistant.deb -n "Chess" -b com.chess.iphone
           ls -la "$OUT"
 
