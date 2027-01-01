@@ -2391,11 +2391,6 @@ static NSArray<NSString *> *maiaCandidatePaths(void) {
 
 static BOOL sMaiaRetryDone = NO;
 
-static BOOL isInitialStartFEN(NSString *fen) {
-    if (!fen.length) return NO;
-    return [fen hasPrefix:@"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w "];
-}
-
 static void ensureMaiaLoaded(void) {
     if (MaiaAvailable()) return;
     if (sMaiaRetryDone) return;
