@@ -30,7 +30,7 @@ jobs:
         env:
           IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          curl -fL --retry 3 -o chess.ipa "$IPA_URL"
+          curl -fL --retry 3 -H "Accept: application/octet-stream" -o chess.ipa "$IPA_URL"
           [ -s chess.ipa ] || { echo "::error::downloaded IPA is empty"; exit 1; }
 
       - name: Read Chess version + set output name
