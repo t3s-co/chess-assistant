@@ -65,6 +65,15 @@ jobs:
           if brew list --versions openssl@1.1 >/dev/null 2>&1; then
             brew unlink openssl@1.1
           fi
+          brew_prefix="$(brew --prefix)"
+          openssl_link="$brew_prefix/bin/openssl"
+          if [ -L "$openssl_link" ]; then
+            case "$(readlink "$openssl_link")" in
+              "$brew_prefix/opt/openssl@1.1/"*|"$brew_prefix/Cellar/openssl@1.1/"*|../opt/openssl@1.1/*|../Cellar/openssl@1.1/*)
+                unlink "$openssl_link"
+                ;;
+            esac
+          fi
 
       - name: Setup Theos
         uses: beerpiss/theos-action@v1
